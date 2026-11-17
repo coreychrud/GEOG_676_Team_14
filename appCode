@@ -1,0 +1,816 @@
+// ============================================================
+// DATA CENTER SITE SUITABILITY ANALYSIS
+// Google Earth Engine - County-Based, Single-Layer Version
+//
+// All controls (slope, population density, datacenter size,
+// natural disasters) feed ONE suitability layer.
+// The layer is colored by a 0-1 suitability score.
+// The selected county is outlined, and everything outside it
+// is dimmed.
+// ============================================================
+
+
+// ============================================================
+// 1. BOUNDARIES, COUNTIES, AND ANALYSIS GRID
+// ============================================================
+
+var usa = ee.FeatureCollection('USDOS/LSIB_SIMPLE/2017')
+  .filter(ee.Filter.eq('country_na', 'United States'));
+
+var analysisProjection = ee.Projection('EPSG:5070');
+
+// Every suitability input is resampled onto this one base grid
+// so all filters line up exactly. Datacenter-sized blocks are
+// then built from these cells (see updateMap).
+var GRID_SCALE = 30; // base analysis cell (meters). Raise to 50 or 100 if it is too slow.
+var analysisGrid = analysisProjection.atScale(GRID_SCALE);
+
+var counties = ee.FeatureCollection('TIGER/2018/Counties');
+var states = ee.FeatureCollection('TIGER/2018/States');
+
+// County dropdown labels now include the state, e.g.
+// "Travis, TX [48453]". Many counties share a name.
+var stateLookup = ee.Dictionary.fromLists(
+  states.aggregate_array('STATEFP'),
+  states.aggregate_array('STUSPS')
+);
+
+var countiesWithLabels = counties.map(function(feature) {
+  var label = ee.String(feature.get('NAME'))
+    .cat(', ')
+    .cat(ee.String(stateLookup.get(feature.get('STATEFP'))))
+    .cat(' [')
+    .cat(ee.String(feature.get('GEOID')))
+    .cat(']');
+  return feature.set('dropdown_label', label);
+});
+
+var DEFAULT_COUNTY_GEOID = '48453'; // Travis County, TX
+
+var defaultCounty = ee.Feature(
+  counties.filter(ee.Filter.eq('GEOID', DEFAULT_COUNTY_GEOID)).first()
+);
+
+
+// ============================================================
+// 2. ELEVATION AND SLOPE
+// ============================================================
+
+var dem = ee.Image('USGS/3DEP/10m').select('elevation');
+
+// No clip(usa): clipping to the national boundary is expensive
+// and unnecessary because everything is clipped to the county.
+var slope = ee.Terrain.slope(dem).rename('slope');
+
+
+// ============================================================
+// 3. POPULATION DENSITY (WorldPop 2025, people per sq. mile)
+// ============================================================
+
+var populationCollection = ee.ImageCollection(
+  'WorldPop/GP/100m/R2025A/v1/pop'
+)
+  .filter(ee.Filter.eq('year', 2025))
+  .filterBounds(usa.geometry());
+
+var populationProjection = ee.Image(
+  populationCollection.first()
+).select('population').projection();
+
+var populationCount = populationCollection
+  .mosaic()
+  .setDefaultProjection(populationProjection)
+  .select('population');
+
+var SQUARE_METERS_PER_SQUARE_MILE = 2589988.110336;
+
+// FIX: pixelArea() is evaluated in whatever projection the map
+// requests, so at most zoom levels the divisor did not match
+// the WorldPop cell the count belongs to. Pinning it to the
+// source projection gives the true area of each WorldPop cell.
+var nativePixelArea = ee.Image.pixelArea().reproject(populationProjection);
+
+var populationDensity = populationCount
+  .divide(nativePixelArea)
+  .multiply(SQUARE_METERS_PER_SQUARE_MILE)
+  .rename('people_per_sq_mile');
+
+// Missing population pixels stay masked (not treated as zero).
+
+
+// ============================================================
+// 4. NATURAL DISASTER DATA
+// ============================================================
+
+var disasterProjection = analysisProjection.atScale(1000);
+
+// ---- 4A. Flood risk: WRI Aqueduct v4 ----
+
+var aqueduct = ee.FeatureCollection(
+  'WRI/Aqueduct_Water_Risk/V4/baseline_annual'
+).filterBounds(usa.geometry());
+
+var mediumHighOrHighRiverFloodZones = aqueduct.filter(
+  ee.Filter.gte('rfr_cat', 3)
+);
+
+var mediumHighOrHighCoastalFloodZones = aqueduct.filter(
+  ee.Filter.gte('cfr_cat', 3)
+);
+
+var floodRasterBase = ee.Image(0)
+  .byte()
+  .setDefaultProjection(disasterProjection);
+
+var riverFloodRisk = floodRasterBase
+  .paint(mediumHighOrHighRiverFloodZones, 1)
+  .gt(0)
+  .unmask(0, false);
+
+var coastalFloodRisk = floodRasterBase
+  .paint(mediumHighOrHighCoastalFloodZones, 1)
+  .gt(0)
+  .unmask(0, false);
+
+var floodRisk = riverFloodRisk
+  .or(coastalFloodRisk)
+  .unmask(0, false)
+  .rename('flood_risk');
+
+// ---- 4B. Wildfire risk: USDA Wildfire Risk to Communities ----
+
+var wildfireCollection = ee.ImageCollection('USDA/WRC/v0');
+
+var wildfireProjection = ee.Image(
+  wildfireCollection.first()
+).select('WHP').projection();
+
+var wildfireData = wildfireCollection
+  .mosaic()
+  .setDefaultProjection(wildfireProjection);
+
+var rawWildfire = wildfireData.select('WHP');
+
+var WILDFIRE_THRESHOLD = 50;
+
+var wildfireRisk = rawWildfire
+  .gte(WILDFIRE_THRESHOLD)
+  .unmask(0, false)
+  .rename('wildfire_risk');
+
+// ---- 4C. Historical hurricane tracks: NOAA IBTrACS ----
+
+var ibtracs = ee.FeatureCollection('NOAA/IBTrACS/v4');
+
+var hurricanePoints = ibtracs
+  .filter(ee.Filter.gte('SEASON', 1980))
+  .filter(ee.Filter.inList('BASIN', ['NA', 'EP']));
+
+var hurricanePointsNearUSA = hurricanePoints
+  .filterBounds(usa.geometry());
+
+var hurricaneStormIDs = ee.List(
+  hurricanePointsNearUSA.aggregate_array('SID')
+).distinct();
+
+var relevantHurricanePoints = hurricanePoints.filter(
+  ee.Filter.inList('SID', hurricaneStormIDs)
+);
+
+var hurricaneTracks = ee.FeatureCollection(
+  hurricaneStormIDs.map(function(stormID) {
+
+    var stormPoints = relevantHurricanePoints
+      .filter(ee.Filter.eq('SID', stormID))
+      .sort('ISO_TIME');
+
+    var coordinates = stormPoints.geometry().coordinates();
+
+    var trackLine = ee.Geometry.LineString(coordinates);
+
+    return ee.Feature(trackLine, {'SID': stormID});
+
+  })
+);
+
+var hurricaneRaster = ee.Image(0)
+  .byte()
+  .setDefaultProjection(disasterProjection)
+  .paint(hurricaneTracks, 1);
+
+var HURRICANE_BUFFER_METERS = 50000;
+
+var hurricaneRisk = hurricaneRaster
+  .focal_max({
+    radius: HURRICANE_BUFFER_METERS,
+    units: 'meters'
+  })
+  .gt(0)
+  .unmask(0, false)
+  .rename('hurricane_risk');
+
+// ---- 4D. Combined disaster risk ----
+
+var disasterRisk = wildfireRisk
+  .or(floodRisk)
+  .or(hurricaneRisk)
+  .unmask(0, false)
+  .toByte()
+  .rename('disaster_risk');
+
+
+// ============================================================
+// 5. PUT EVERY INPUT ON THE SAME BASE GRID
+// ============================================================
+
+// Slope: the DEM is 10 m, but the analysis grid is coarser.
+// Taking one 10 m sample per cell (what a plain reproject
+// does) is noisy. Average the slope inside each cell instead. Swap mean() for max() for a stricter test.
+var slopeGrid = slope
+  .reduceResolution({
+    reducer: ee.Reducer.mean(),
+    maxPixels: 1024
+  })
+  .reproject(analysisGrid);
+
+var popDensityGrid = populationDensity.reproject(analysisGrid);
+
+var disasterGrid = disasterRisk.reproject(analysisGrid);
+
+
+// ============================================================
+// 6. INITIAL UI VALUES
+// ============================================================
+
+var INITIAL_SLOPE = 5;
+var INITIAL_POPULATION = 500;
+var INITIAL_DATACENTER_SIZE = 1000000;
+
+var selectedCountyGEOID = DEFAULT_COUNTY_GEOID;
+
+var SCORE_PALETTE = ['d73027', 'fee08b', '1a9850']; // red -> yellow -> green
+
+
+// ============================================================
+// 7. CONTROLS
+// ============================================================
+
+var countyDropdown = ui.Select({
+  items: ['Loading counties...'],
+  placeholder: 'Select a county',
+  style: {stretch: 'horizontal'}
+});
+
+var countyLabel = ui.Label('Currently viewing: Travis, TX');
+
+// Slope
+
+var slopeSlider = ui.Slider({
+  min: 0,
+  max: 90,
+  value: INITIAL_SLOPE,
+  step: 0.01,
+  style: {stretch: 'horizontal'}
+});
+
+var slopeTextbox = ui.Textbox({
+  value: String(INITIAL_SLOPE),
+  style: {width: '75px'}
+});
+
+// Population
+
+var populationSlider = ui.Slider({
+  min: 0,
+  max: 5000,
+  value: INITIAL_POPULATION,
+  step: 25,
+  style: {stretch: 'horizontal'}
+});
+
+var populationLabel = ui.Label(
+  'Maximum population density: 500 people/sq. mile'
+);
+
+var populationOverlayCheckbox = ui.Checkbox({
+  label: 'Show population density reference layer',
+  value: false
+});
+
+// Datacenter size
+
+var MIN_DATACENTER_SIZE = 100000;
+var MAX_DATACENTER_SIZE = 20000000;
+var DATACENTER_SIZE_STEP = 100000;
+
+var datacenterSizeSlider = ui.Slider({
+  min: MIN_DATACENTER_SIZE,
+  max: MAX_DATACENTER_SIZE,
+  value: INITIAL_DATACENTER_SIZE,
+  step: DATACENTER_SIZE_STEP,
+  style: {stretch: 'horizontal'}
+});
+
+var datacenterSizeTextbox = ui.Textbox({
+  value: String(INITIAL_DATACENTER_SIZE),
+  style: {width: '115px'}
+});
+
+var datacenterSizeLabel = ui.Label(
+  'Datacenter Size: 1,000,000 sq. ft.'
+);
+
+// Disasters (a filter on the main layer, not a separate layer)
+
+var disasterCheckbox = ui.Checkbox({
+  label: 'Exclude natural disaster zones',
+  value: false
+});
+
+
+// ============================================================
+// 8. MAP LAYERS
+// ============================================================
+
+// Placeholders. updateMap() fills in the real images.
+var placeholder = ee.Image(0).selfMask();
+
+// Optional reference layer (not part of the suitability result).
+var populationOverlayLayer = ui.Map.Layer(
+  placeholder,
+  {
+    min: 0,
+    max: 5000,
+    palette: ['1a9850', 'ffffbf', 'fdae61', 'd73027']
+  },
+  'Population Density (people per sq. mile)',
+  false
+);
+
+// Dims everything outside the selected county.
+var outsideCountyLayer = ui.Map.Layer(
+  placeholder,
+  {min: 0, max: 1, palette: ['000000']},
+  'Outside County (dimmed)',
+  true,
+  0.45
+);
+
+// THE suitability layer. Slope, population, datacenter size,
+// and disaster filters all change this one layer.
+var suitabilityLayer = ui.Map.Layer(
+  placeholder,
+  {min: 0, max: 1, palette: SCORE_PALETTE},
+  'Suitable Sites',
+  true,
+  0.5 // 0 = invisible, 1 = solid. Adjustable with the panel slider.
+);
+
+// County boundary line, drawn on top.
+var countyOutlineLayer = ui.Map.Layer(
+  placeholder,
+  {palette: ['000000']},
+  'County Outline',
+  true
+);
+
+Map.layers().reset([
+  populationOverlayLayer,
+  outsideCountyLayer,
+  suitabilityLayer,
+  countyOutlineLayer
+]);
+
+
+// ============================================================
+// 9. MAIN UPDATE FUNCTION
+// ============================================================
+
+function updateMap(centerOnCounty) {
+
+  var selectedCounty = ee.Feature(
+    counties.filter(ee.Filter.eq('GEOID', selectedCountyGEOID)).first()
+  );
+  var countyGeometry = selectedCounty.geometry();
+  var countyFC = ee.FeatureCollection([selectedCounty]);
+
+  var slopeThreshold = slopeSlider.getValue();
+  var maxPopulation = populationSlider.getValue();
+  var excludeDisasters = disasterCheckbox.getValue();
+  var datacenterSize = datacenterSizeSlider.getValue();
+
+
+  // ---- A. HARD CONSTRAINTS (all on the base grid) ----
+
+  var suitable = slopeGrid.lte(slopeThreshold)
+    .and(popDensityGrid.lte(maxPopulation));
+
+  if (excludeDisasters) {
+    suitable = suitable.and(disasterGrid.eq(0));
+  }
+
+  // Outside the county and missing data count as unsuitable,
+  // so a footprint cannot hang over the county line or onto
+  // cells with no data.
+  suitable = suitable
+    .rename('suitable')
+    .clip(countyGeometry)
+    .unmask(0, false)
+    .reproject(analysisGrid);
+
+
+  // ---- B. DATACENTER FOOTPRINT AS SQUARE BLOCKS ----
+
+  var SQUARE_FEET_TO_SQUARE_METERS = 0.09290304;
+
+  var sideMeters = Math.sqrt(datacenterSize * SQUARE_FEET_TO_SQUARE_METERS);
+
+  // Never build blocks finer than the base grid.
+  var blockSize = Math.max(sideMeters, GRID_SCALE);
+
+  // Grid whose cells are exactly one datacenter footprint wide.
+  var blockGrid = analysisProjection.atScale(blockSize);
+
+  var maxPixelsPerBlock = Math.ceil(Math.pow(blockSize / GRID_SCALE + 2, 2));
+
+  // A block is suitable only if EVERY base cell inside it passes
+  // every filter (min of a 0/1 image).
+  var suitableBlocks = suitable
+    .reduceResolution({
+      reducer: ee.Reducer.min(),
+      maxPixels: maxPixelsPerBlock
+    })
+    .reproject(blockGrid)
+    .eq(1);
+
+
+  // ---- C. SUITABILITY SCORE (0 = marginal, 1 = best) ----
+
+  // Headroom under each threshold: flat, sparsely populated
+  // land scores highest; land right at a limit scores lowest.
+  var slopeScore = slopeGrid
+    .divide(Math.max(slopeThreshold, 0.1))
+    .multiply(-1).add(1)
+    .clamp(0, 1);
+
+  var populationScore = popDensityGrid
+    .divide(Math.max(maxPopulation, 1))
+    .multiply(-1).add(1)
+    .clamp(0, 1);
+
+  var score = slopeScore
+    .add(populationScore)
+    .divide(2)
+    .rename('suitability');
+
+
+  // ---- D. UPDATE THE SINGLE SUITABILITY LAYER ----
+
+  // Color each block by the average score of the cells inside it.
+  var scoreBlocks = score
+    .reduceResolution({
+      reducer: ee.Reducer.mean(),
+      maxPixels: maxPixelsPerBlock
+    })
+    .reproject(blockGrid);
+
+  suitabilityLayer.setEeObject(scoreBlocks.updateMask(suitableBlocks));
+
+  suitabilityLayer.setName(
+    'Suitable Sites | Slope <= ' + slopeThreshold.toFixed(2) +
+    ' deg | Pop <= ' + maxPopulation.toLocaleString() +
+    '/sq mi | ' + datacenterSize.toLocaleString() + ' sq. ft.' +
+    (excludeDisasters ? ' | No disaster zones' : '')
+  );
+
+
+  // ---- E. COUNTY OUTLINE AND DIMMED SURROUNDINGS ----
+
+  countyOutlineLayer.setEeObject(
+    ee.Image().byte().paint({
+      featureCollection: countyFC,
+      color: 1,
+      width: 3
+    })
+  );
+
+  outsideCountyLayer.setEeObject(
+    ee.Image.constant(1).byte().paint(countyFC, 0).selfMask()
+  );
+
+
+  // ---- F. POPULATION REFERENCE LAYER ----
+
+  populationOverlayLayer.setEeObject(
+    popDensityGrid.clip(countyGeometry)
+  );
+
+  populationOverlayLayer.setShown(populationOverlayCheckbox.getValue());
+
+
+  // ---- G. RECENTER ----
+
+  if (centerOnCounty) {
+    // No fixed zoom, so large counties are fully in view.
+    Map.centerObject(selectedCounty);
+  }
+
+}
+
+
+// ============================================================
+// 10. EVENT LISTENERS
+// ============================================================
+
+countyDropdown.onChange(function(value) {
+
+  if (!value) {
+    return;
+  }
+
+  var match = value.match(/\[(\d+)\]$/);
+
+  if (!match) {
+    print('Could not extract GEOID from:', value);
+    return;
+  }
+
+  selectedCountyGEOID = match[1];
+
+  countyLabel.setValue(
+    'Currently viewing: ' + value.replace(/\s*\[\d+\]$/, '')
+  );
+
+  updateMap(true);
+
+});
+
+slopeSlider.onChange(function(value) {
+  slopeTextbox.setValue(Number(value).toFixed(2), false);
+  updateMap(false);
+});
+
+slopeTextbox.onChange(function(text) {
+
+  var num = Number(text);
+
+  if (!isNaN(num) && isFinite(num) && num >= 0 && num <= 90) {
+
+    num = Math.round(num * 100) / 100;
+    slopeSlider.setValue(num, false);
+    slopeTextbox.setValue(num.toFixed(2), false);
+    updateMap(false);
+
+  } else {
+
+    slopeTextbox.setValue(Number(slopeSlider.getValue()).toFixed(2), false);
+
+  }
+
+});
+
+populationSlider.onChange(function(value) {
+  populationLabel.setValue(
+    'Maximum population density: ' +
+    value.toLocaleString() + ' people/sq. mile'
+  );
+  updateMap(false);
+});
+
+populationOverlayCheckbox.onChange(function(value) {
+  populationOverlayLayer.setShown(value);
+});
+
+datacenterSizeSlider.onChange(function(value) {
+  datacenterSizeTextbox.setValue(String(value), false);
+  datacenterSizeLabel.setValue(
+    'Datacenter Size: ' + value.toLocaleString() + ' sq. ft.'
+  );
+  updateMap(false);
+});
+
+datacenterSizeTextbox.onChange(function(text) {
+
+  var num = Number(text.replace(/,/g, ''));
+
+  if (
+    !isNaN(num) && isFinite(num) &&
+    num >= MIN_DATACENTER_SIZE && num <= MAX_DATACENTER_SIZE
+  ) {
+
+    num = Math.round(num / DATACENTER_SIZE_STEP) * DATACENTER_SIZE_STEP;
+    num = Math.max(MIN_DATACENTER_SIZE, Math.min(MAX_DATACENTER_SIZE, num));
+
+    datacenterSizeSlider.setValue(num, false);
+    datacenterSizeTextbox.setValue(String(num), false);
+    datacenterSizeLabel.setValue(
+      'Datacenter Size: ' + num.toLocaleString() + ' sq. ft.'
+    );
+    updateMap(false);
+
+  } else {
+
+    datacenterSizeTextbox.setValue(
+      String(datacenterSizeSlider.getValue()),
+      false
+    );
+
+  }
+
+});
+
+disasterCheckbox.onChange(function(value) {
+  updateMap(false);
+});
+
+
+// ============================================================
+// 11. UI PANEL
+// ============================================================
+
+function sectionLabel(text, topMargin) {
+  return ui.Label({
+    value: text,
+    style: {fontWeight: 'bold', margin: topMargin + ' 0 5px 0'}
+  });
+}
+
+// Opacity of the suitability layer.
+
+var opacitySlider = ui.Slider({
+  min: 0.1,
+  max: 1,
+  value: 0.5,
+  step: 0.05,
+  style: {stretch: 'horizontal'},
+  onChange: function(value) {
+    suitabilityLayer.setOpacity(value);
+  }
+});
+
+// Legend for the suitability score.
+
+var legendGradient = ee.Image.pixelLonLat()
+  .select('longitude')
+  .multiply(0.01)
+  .visualize({min: 0, max: 1, palette: SCORE_PALETTE});
+
+var legendBar = ui.Thumbnail({
+  image: legendGradient,
+  params: {bbox: [0, 0, 100, 8], dimensions: '300x16', format: 'png'},
+  style: {stretch: 'horizontal', margin: '0 8px', maxHeight: '24px'}
+});
+
+var legendLabels = ui.Panel(
+  [
+    ui.Label('Marginal', {margin: '0 8px', stretch: 'horizontal'}),
+    ui.Label('Best', {margin: '0 8px'})
+  ],
+  ui.Panel.Layout.flow('horizontal')
+);
+
+var panel = ui.Panel({
+
+  widgets: [
+
+    ui.Label({
+      value: 'DATA CENTER SITE SELECTION',
+      style: {fontWeight: 'bold', fontSize: '18px', margin: '0 0 10px 0'}
+    }),
+
+    sectionLabel('SELECT COUNTY', '10px'),
+    countyDropdown,
+    countyLabel,
+
+    sectionLabel('LAND SUITABILITY', '15px'),
+    ui.Label('Maximum Slope (degrees):'),
+    ui.Panel(
+      [slopeSlider, slopeTextbox],
+      ui.Panel.Layout.flow('horizontal'),
+      {stretch: 'horizontal'}
+    ),
+
+    sectionLabel('MAXIMUM POPULATION DENSITY', '15px'),
+    populationLabel,
+    populationSlider,
+    populationOverlayCheckbox,
+
+    sectionLabel('DATACENTER REQUIREMENTS', '15px'),
+    datacenterSizeLabel,
+    ui.Panel(
+      [datacenterSizeSlider, datacenterSizeTextbox],
+      ui.Panel.Layout.flow('horizontal'),
+      {stretch: 'horizontal'}
+    ),
+
+    sectionLabel('NATURAL DISASTER FILTERS', '15px'),
+    disasterCheckbox,
+
+    sectionLabel('SUITABILITY LAYER OPACITY', '15px'),
+    opacitySlider,
+
+    sectionLabel('SUITABILITY SCORE', '15px'),
+    legendBar,
+    legendLabels
+
+  ],
+
+  layout: ui.Panel.Layout.flow('vertical'),
+
+  style: {width: '390px', padding: '12px', position: 'top-left'}
+
+});
+
+Map.add(panel);
+
+
+// ============================================================
+// 12. LOAD COUNTY DROPDOWN OPTIONS
+// ============================================================
+
+countiesWithLabels
+  .aggregate_array('dropdown_label')
+  .distinct()
+  .sort()
+  .evaluate(function(items, error) {
+
+    if (error) {
+      print('Error loading county list:', error);
+      return;
+    }
+
+    if (!items || items.length === 0) {
+      print('No counties were returned.');
+      return;
+    }
+
+    print('Number of counties loaded:', items.length);
+
+    countyDropdown.items().reset(items);
+
+    var defaultLabel = items.filter(function(item) {
+      return item.indexOf('[' + DEFAULT_COUNTY_GEOID + ']') !== -1;
+    })[0];
+
+    if (defaultLabel) {
+
+      countyDropdown.setValue(defaultLabel, false);
+
+      countyLabel.setValue(
+        'Currently viewing: ' + defaultLabel.replace(/\s*\[\d+\]$/, '')
+      );
+
+    } else {
+      print('Could not find the default county.');
+    }
+
+  });
+
+
+// ============================================================
+// 13. INITIALIZE
+// ============================================================
+
+Map.centerObject(defaultCounty, 9);
+
+updateMap(false);
+
+
+// ============================================================
+// 14. DIAGNOSTICS (optional - delete once data is verified)
+// ============================================================
+
+var testCounty = defaultCounty.geometry();
+
+print('River flood features in default county:',
+  mediumHighOrHighRiverFloodZones.filterBounds(testCounty).size());
+
+print('Coastal flood features in default county:',
+  mediumHighOrHighCoastalFloodZones.filterBounds(testCounty).size());
+
+print('Wildfire source image count:', wildfireCollection.size());
+
+print('Wildfire risk values in default county:',
+  wildfireRisk.reduceRegion({
+    reducer: ee.Reducer.frequencyHistogram(),
+    geometry: testCounty,
+    scale: 1000,
+    crs: analysisProjection,
+    maxPixels: 1e9,
+    bestEffort: true
+  }));
+
+print('Hurricane tracks intersecting default county:',
+  hurricaneTracks.filterBounds(testCounty).size());
+
+print('Combined disaster values in default county:',
+  disasterRisk.reduceRegion({
+    reducer: ee.Reducer.frequencyHistogram(),
+    geometry: testCounty,
+    scale: 1000,
+    crs: analysisProjection,
+    maxPixels: 1e9,
+    bestEffort: true
+  }));
+
+print('Data center suitability application initialized.');
