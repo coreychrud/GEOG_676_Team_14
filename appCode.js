@@ -3,7 +3,8 @@
 // Google Earth Engine - County-Based, Single-Layer Version
 //
 // All controls (slope, population density, datacenter size,
-// natural disasters) feed ONE suitability layer.
+// power access, land cover, water stress, natural disasters)
+// feed ONE suitability layer.
 // The layer is colored by a 0-1 suitability score.
 // The selected county is outlined, and everything outside it
 // is dimmed.
@@ -93,9 +94,13 @@ var nativePixelArea = ee.Image.pixelArea().reproject(populationProjection);
 var populationDensity = populationCount
   .divide(nativePixelArea)
   .multiply(SQUARE_METERS_PER_SQUARE_MILE)
-  .rename('people_per_sq_mile');
-
-// Missing population pixels stay masked (not treated as zero).
+  .rename('people_per_sq_mile')
+  // WorldPop R2025A is a constrained product: cells with no
+  // buildings are left masked instead of set to 0. Treat them as
+  // 0 people, otherwise all empty rural land (the best sites)
+  // fails the population filter. Open water is removed by the
+  // land cover filter instead.
+  .unmask(0, false);
 
 
 // ============================================================
@@ -220,22 +225,96 @@ var disasterRisk = wildfireRisk
 
 
 // ============================================================
+// 4E. POWER PLANTS (WRI Global Power Plant Database)
+// ============================================================
+
+// Data centers need a large, reliable power supply. Distance
+// to the nearest plant above a chosen capacity is used as a
+// stand-in for grid access (transmission lines and substations
+// are not in the Earth Engine catalog).
+var powerPlants = ee.FeatureCollection('WRI/GPPD/power_plants')
+  .filter(ee.Filter.eq('country', 'USA'));
+
+// Distance is computed on a coarser grid, then sampled onto the
+// base grid. 250 m is plenty for distances measured in km.
+var POWER_DISTANCE_SCALE = 250;
+
+
+// ============================================================
+// 4F. LAND COVER (NLCD 2021) AND PROTECTED AREAS (WDPA)
+// ============================================================
+
+// NLCD covers the lower 48 states only. Cells with no land
+// cover data (Alaska, Hawaii) pass this filter rather than
+// blanking out the whole county.
+var landcover = ee.ImageCollection('USGS/NLCD_RELEASES/2021_REL/NLCD')
+  .first()
+  .select('landcover');
+
+// 11 open water, 12 ice/snow, 90 woody wetlands, 95 herbaceous wetlands
+var WATER_WETLAND_CLASSES = [11, 12, 90, 95];
+// 23 developed medium intensity, 24 developed high intensity
+var DEVELOPED_CLASSES = [23, 24];
+
+function landcoverIsNot(classes) {
+  var hit = ee.Image(0);
+  classes.forEach(function(c) {
+    hit = hit.or(landcover.eq(c));
+  });
+  return hit.not().unmask(1, false);
+}
+
+var notWaterOrWetland = landcoverIsNot(WATER_WETLAND_CLASSES);
+var notDeveloped = landcoverIsNot(DEVELOPED_CLASSES);
+
+var protectedAreas = ee.FeatureCollection('WCMC/WDPA/current/polygons')
+  .filter(ee.Filter.neq('STATUS', 'Proposed'));
+
+
+// ============================================================
+// 4G. WATER STRESS (WRI Aqueduct v4 baseline water stress)
+// ============================================================
+
+// bws_cat: 0 low, 1 low-medium, 2 medium-high, 3 high,
+// 4 extremely high, -1 arid and low water use. Arid areas are
+// treated as extremely high, since there is little water to use.
+// Areas with no rating are left masked (they fail the filter).
+var waterStress = ee.Image()
+  .float()
+  .paint(aqueduct.filter(ee.Filter.gte('bws_cat', -1)), 'bws_cat')
+  .setDefaultProjection(disasterProjection);
+
+waterStress = waterStress
+  .where(waterStress.eq(-1), 4)
+  .rename('water_stress');
+
+var WATER_STRESS_LABELS = [
+  'Low', 'Low-medium', 'Medium-high', 'High', 'Extremely high'
+];
+
+
+// ============================================================
 // 5. PUT EVERY INPUT ON THE SAME BASE GRID
 // ============================================================
 
-// Slope: the DEM is 10 m, but the analysis grid is coarser.
-// Taking one 10 m sample per cell (what a plain reproject
-// does) is noisy. Average the slope inside each cell instead. Swap mean() for max() for a stricter test.
-var slopeGrid = slope
-  .reduceResolution({
-    reducer: ee.Reducer.mean(),
-    maxPixels: 1024
-  })
-  .reproject(analysisGrid);
+// Slope: resample the 10 m DEM to the 30 m grid first, then
+// compute slope on that grid. Averaging 10 m slope into each
+// cell with reduceResolution ran out of Earth Engine memory on
+// a whole county ("User memory limit exceeded"), so the
+// suitability layer never drew. Tested on Travis County.
+var slopeGrid = ee.Terrain.slope(
+  dem.resample('bilinear').reproject(analysisGrid)
+).rename('slope');
 
 var popDensityGrid = populationDensity.reproject(analysisGrid);
 
 var disasterGrid = disasterRisk.reproject(analysisGrid);
+
+var notWaterOrWetlandGrid = notWaterOrWetland.reproject(analysisGrid);
+
+var notDevelopedGrid = notDeveloped.reproject(analysisGrid);
+
+var waterStressGrid = waterStress.reproject(analysisGrid);
 
 
 // ============================================================
@@ -245,6 +324,9 @@ var disasterGrid = disasterRisk.reproject(analysisGrid);
 var INITIAL_SLOPE = 5;
 var INITIAL_POPULATION = 500;
 var INITIAL_DATACENTER_SIZE = 1000000;
+var INITIAL_POWER_DISTANCE_KM = 20;
+var INITIAL_PLANT_CAPACITY_MW = 100;
+var INITIAL_WATER_STRESS = 2; // up to Medium-high
 
 var selectedCountyGEOID = DEFAULT_COUNTY_GEOID;
 
@@ -327,6 +409,68 @@ var disasterCheckbox = ui.Checkbox({
   value: false
 });
 
+// Power
+
+var powerDistanceSlider = ui.Slider({
+  min: 1,
+  max: 50,
+  value: INITIAL_POWER_DISTANCE_KM,
+  step: 1,
+  style: {stretch: 'horizontal'}
+});
+
+var powerDistanceLabel = ui.Label(
+  'Maximum distance to a power plant: ' + INITIAL_POWER_DISTANCE_KM + ' km'
+);
+
+var plantCapacitySlider = ui.Slider({
+  min: 0,
+  max: 1000,
+  value: INITIAL_PLANT_CAPACITY_MW,
+  step: 50,
+  style: {stretch: 'horizontal'}
+});
+
+var plantCapacityLabel = ui.Label(
+  'Only count plants of at least ' + INITIAL_PLANT_CAPACITY_MW + ' MW'
+);
+
+var powerPlantsCheckbox = ui.Checkbox({
+  label: 'Show power plants',
+  value: true
+});
+
+// Land cover
+
+var waterWetlandCheckbox = ui.Checkbox({
+  label: 'Exclude open water and wetlands',
+  value: true
+});
+
+var developedCheckbox = ui.Checkbox({
+  label: 'Exclude medium and high intensity development',
+  value: true
+});
+
+var protectedCheckbox = ui.Checkbox({
+  label: 'Exclude protected areas (parks, refuges, etc.)',
+  value: true
+});
+
+// Water stress
+
+var waterStressSlider = ui.Slider({
+  min: 0,
+  max: 4,
+  value: INITIAL_WATER_STRESS,
+  step: 1,
+  style: {stretch: 'horizontal'}
+});
+
+var waterStressLabel = ui.Label(
+  'Highest water stress allowed: ' + WATER_STRESS_LABELS[INITIAL_WATER_STRESS]
+);
+
 
 // ============================================================
 // 8. MAP LAYERS
@@ -374,11 +518,20 @@ var countyOutlineLayer = ui.Map.Layer(
   true
 );
 
+// Power plants in and near the selected county.
+var powerPlantsLayer = ui.Map.Layer(
+  ee.FeatureCollection([]),
+  {color: '6a0dad'},
+  'Power Plants',
+  true
+);
+
 Map.layers().reset([
   populationOverlayLayer,
   outsideCountyLayer,
   suitabilityLayer,
-  countyOutlineLayer
+  countyOutlineLayer,
+  powerPlantsLayer
 ]);
 
 
@@ -398,15 +551,58 @@ function updateMap(centerOnCounty) {
   var maxPopulation = populationSlider.getValue();
   var excludeDisasters = disasterCheckbox.getValue();
   var datacenterSize = datacenterSizeSlider.getValue();
+  var maxPowerDistanceKm = powerDistanceSlider.getValue();
+  var minPlantCapacity = plantCapacitySlider.getValue();
+  var maxWaterStress = waterStressSlider.getValue();
+
+  var maxPowerDistanceMeters = maxPowerDistanceKm * 1000;
+
+
+  // ---- POWER: distance to the nearest qualifying plant ----
+
+  // Plants just outside the county still count, so search a
+  // buffer around it.
+  var nearbyPlants = powerPlants
+    .filter(ee.Filter.gte('capacitymw', minPlantCapacity))
+    .filterBounds(countyGeometry.buffer(maxPowerDistanceMeters));
+
+  // Cells farther than the limit come back masked.
+  var powerDistanceGrid = nearbyPlants
+    .distance({searchRadius: maxPowerDistanceMeters, maxError: 100})
+    .reproject(analysisProjection.atScale(POWER_DISTANCE_SCALE))
+    .reproject(analysisGrid)
+    .rename('power_distance');
+
+
+  // ---- PROTECTED AREAS in this county ----
+
+  var notProtectedGrid = ee.Image(1)
+    .byte()
+    .paint(protectedAreas.filterBounds(countyGeometry), 0)
+    .reproject(analysisGrid);
 
 
   // ---- A. HARD CONSTRAINTS (all on the base grid) ----
 
   var suitable = slopeGrid.lte(slopeThreshold)
-    .and(popDensityGrid.lte(maxPopulation));
+    .and(popDensityGrid.lte(maxPopulation))
+    .and(powerDistanceGrid.lte(maxPowerDistanceMeters))
+    .and(waterStressGrid.lte(maxWaterStress));
 
   if (excludeDisasters) {
     suitable = suitable.and(disasterGrid.eq(0));
+  }
+
+  if (waterWetlandCheckbox.getValue()) {
+    suitable = suitable.and(notWaterOrWetlandGrid);
+  }
+
+  if (developedCheckbox.getValue()) {
+    suitable = suitable.and(notDevelopedGrid);
+  }
+
+  if (protectedCheckbox.getValue()) {
+    suitable = suitable.and(notProtectedGrid);
   }
 
   // Outside the county and missing data count as unsuitable,
@@ -458,9 +654,23 @@ function updateMap(centerOnCounty) {
     .multiply(-1).add(1)
     .clamp(0, 1);
 
+  // Closer to power is better.
+  var powerScore = powerDistanceGrid
+    .divide(maxPowerDistanceMeters)
+    .multiply(-1).add(1)
+    .clamp(0, 1);
+
+  // Lower water stress is better (0 = low, 4 = extremely high).
+  var waterScore = waterStressGrid
+    .divide(4)
+    .multiply(-1).add(1)
+    .clamp(0, 1);
+
   var score = slopeScore
     .add(populationScore)
-    .divide(2)
+    .add(powerScore)
+    .add(waterScore)
+    .divide(4)
     .rename('suitability');
 
 
@@ -480,8 +690,16 @@ function updateMap(centerOnCounty) {
     'Suitable Sites | Slope <= ' + slopeThreshold.toFixed(2) +
     ' deg | Pop <= ' + maxPopulation.toLocaleString() +
     '/sq mi | ' + datacenterSize.toLocaleString() + ' sq. ft.' +
+    ' | Power <= ' + maxPowerDistanceKm + ' km (' + minPlantCapacity + '+ MW)' +
+    ' | Water stress <= ' + WATER_STRESS_LABELS[maxWaterStress] +
     (excludeDisasters ? ' | No disaster zones' : '')
   );
+
+
+  // ---- POWER PLANTS LAYER ----
+
+  powerPlantsLayer.setEeObject(nearbyPlants);
+  powerPlantsLayer.setShown(powerPlantsCheckbox.getValue());
 
 
   // ---- E. COUNTY OUTLINE AND DIMMED SURROUNDINGS ----
@@ -623,6 +841,43 @@ disasterCheckbox.onChange(function(value) {
   updateMap(false);
 });
 
+powerDistanceSlider.onChange(function(value) {
+  powerDistanceLabel.setValue(
+    'Maximum distance to a power plant: ' + value + ' km'
+  );
+  updateMap(false);
+});
+
+plantCapacitySlider.onChange(function(value) {
+  plantCapacityLabel.setValue(
+    'Only count plants of at least ' + value + ' MW'
+  );
+  updateMap(false);
+});
+
+powerPlantsCheckbox.onChange(function(value) {
+  powerPlantsLayer.setShown(value);
+});
+
+waterWetlandCheckbox.onChange(function() {
+  updateMap(false);
+});
+
+developedCheckbox.onChange(function() {
+  updateMap(false);
+});
+
+protectedCheckbox.onChange(function() {
+  updateMap(false);
+});
+
+waterStressSlider.onChange(function(value) {
+  waterStressLabel.setValue(
+    'Highest water stress allowed: ' + WATER_STRESS_LABELS[value]
+  );
+  updateMap(false);
+});
+
 
 // ============================================================
 // 11. UI PANEL
@@ -703,6 +958,22 @@ var panel = ui.Panel({
       {stretch: 'horizontal'}
     ),
 
+    sectionLabel('POWER ACCESS', '15px'),
+    powerDistanceLabel,
+    powerDistanceSlider,
+    plantCapacityLabel,
+    plantCapacitySlider,
+    powerPlantsCheckbox,
+
+    sectionLabel('LAND COVER', '15px'),
+    waterWetlandCheckbox,
+    developedCheckbox,
+    protectedCheckbox,
+
+    sectionLabel('WATER STRESS', '15px'),
+    waterStressLabel,
+    waterStressSlider,
+
     sectionLabel('NATURAL DISASTER FILTERS', '15px'),
     disasterCheckbox,
 
@@ -717,7 +988,8 @@ var panel = ui.Panel({
 
   layout: ui.Panel.Layout.flow('vertical'),
 
-  style: {width: '390px', padding: '12px', position: 'top-left'}
+  // maxHeight keeps the longer panel scrollable on small screens.
+  style: {width: '390px', maxHeight: '95%', padding: '12px', position: 'top-left'}
 
 });
 
