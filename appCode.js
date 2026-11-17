@@ -94,9 +94,13 @@ var nativePixelArea = ee.Image.pixelArea().reproject(populationProjection);
 var populationDensity = populationCount
   .divide(nativePixelArea)
   .multiply(SQUARE_METERS_PER_SQUARE_MILE)
-  .rename('people_per_sq_mile');
-
-// Missing population pixels stay masked (not treated as zero).
+  .rename('people_per_sq_mile')
+  // WorldPop R2025A is a constrained product: cells with no
+  // buildings are left masked instead of set to 0. Treat them as
+  // 0 people, otherwise all empty rural land (the best sites)
+  // fails the population filter. Open water is removed by the
+  // land cover filter instead.
+  .unmask(0, false);
 
 
 // ============================================================
@@ -293,15 +297,14 @@ var WATER_STRESS_LABELS = [
 // 5. PUT EVERY INPUT ON THE SAME BASE GRID
 // ============================================================
 
-// Slope: the DEM is 10 m, but the analysis grid is coarser.
-// Taking one 10 m sample per cell (what a plain reproject
-// does) is noisy. Average the slope inside each cell instead. Swap mean() for max() for a stricter test.
-var slopeGrid = slope
-  .reduceResolution({
-    reducer: ee.Reducer.mean(),
-    maxPixels: 1024
-  })
-  .reproject(analysisGrid);
+// Slope: resample the 10 m DEM to the 30 m grid first, then
+// compute slope on that grid. Averaging 10 m slope into each
+// cell with reduceResolution ran out of Earth Engine memory on
+// a whole county ("User memory limit exceeded"), so the
+// suitability layer never drew. Tested on Travis County.
+var slopeGrid = ee.Terrain.slope(
+  dem.resample('bilinear').reproject(analysisGrid)
+).rename('slope');
 
 var popDensityGrid = populationDensity.reproject(analysisGrid);
 
