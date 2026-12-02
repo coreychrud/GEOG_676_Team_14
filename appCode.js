@@ -8,6 +8,12 @@
 // The layer is colored by a 0-1 suitability score.
 // The selected county is outlined, and everything outside it
 // is dimmed.
+//
+// UPDATE: scores are now spread across the whole color ramp.
+//  - Water stress score is normalized to the slider limit.
+//  - Colors can be stretched to the 5th-95th percentile of the
+//    passing blocks in the selected county (checkbox), so red
+//    means "worst in this county" and green "best in this county".
 // ============================================================
 
 
@@ -29,7 +35,7 @@ var analysisGrid = analysisProjection.atScale(GRID_SCALE);
 var counties = ee.FeatureCollection('TIGER/2018/Counties');
 var states = ee.FeatureCollection('TIGER/2018/States');
 
-// County dropdown labels now include the state, e.g.
+// County dropdown labels include the state, e.g.
 // "Travis, TX [48453]". Many counties share a name.
 var stateLookup = ee.Dictionary.fromLists(
   states.aggregate_array('STATEFP'),
@@ -85,8 +91,8 @@ var populationCount = populationCollection
 
 var SQUARE_METERS_PER_SQUARE_MILE = 2589988.110336;
 
-// FIX: pixelArea() is evaluated in whatever projection the map
-// requests, so at most zoom levels the divisor did not match
+// pixelArea() is evaluated in whatever projection the map
+// requests, so at most zoom levels the divisor would not match
 // the WorldPop cell the count belongs to. Pinning it to the
 // source projection gives the true area of each WorldPop cell.
 var nativePixelArea = ee.Image.pixelArea().reproject(populationProjection);
@@ -332,6 +338,10 @@ var selectedCountyGEOID = DEFAULT_COUNTY_GEOID;
 
 var SCORE_PALETTE = ['d73027', 'fee08b', '1a9850']; // red -> yellow -> green
 
+// Counts map updates so a slow, older color-range result can
+// never overwrite the colors of a newer update.
+var updateCounter = 0;
+
 
 // ============================================================
 // 7. CONTROLS
@@ -471,6 +481,13 @@ var waterStressLabel = ui.Label(
   'Highest water stress allowed: ' + WATER_STRESS_LABELS[INITIAL_WATER_STRESS]
 );
 
+// Color stretch
+
+var stretchCheckbox = ui.Checkbox({
+  label: "Stretch colors to this county's score range",
+  value: true
+});
+
 
 // ============================================================
 // 8. MAP LAYERS
@@ -539,7 +556,22 @@ Map.layers().reset([
 // 9. MAIN UPDATE FUNCTION
 // ============================================================
 
+// Legend text depends on the color mode. The labels are created
+// in section 11; this function is only called after that.
+var legendLowLabel;
+var legendHighLabel;
+
+function applyLegendMode(stretched) {
+  if (!legendLowLabel || !legendHighLabel) {
+    return;
+  }
+  legendLowLabel.setValue(stretched ? 'Relatively marginal' : 'Marginal (0)');
+  legendHighLabel.setValue(stretched ? 'Relatively best' : 'Best (1)');
+}
+
 function updateMap(centerOnCounty) {
+
+  var myUpdate = ++updateCounter;
 
   var selectedCounty = ee.Feature(
     counties.filter(ee.Filter.eq('GEOID', selectedCountyGEOID)).first()
@@ -660,9 +692,12 @@ function updateMap(centerOnCounty) {
     .multiply(-1).add(1)
     .clamp(0, 1);
 
-  // Lower water stress is better (0 = low, 4 = extremely high).
+  // Lower water stress is better. FIX: normalized to the slider
+  // limit (like the other three components) instead of the fixed
+  // maximum of 4, which put a floor under this score and kept the
+  // total from ever reaching the red end of the palette.
   var waterScore = waterStressGrid
-    .divide(4)
+    .divide(Math.max(maxWaterStress, 1))
     .multiply(-1).add(1)
     .clamp(0, 1);
 
@@ -684,7 +719,9 @@ function updateMap(centerOnCounty) {
     })
     .reproject(blockGrid);
 
-  suitabilityLayer.setEeObject(scoreBlocks.updateMask(suitableBlocks));
+  var finalScore = scoreBlocks.updateMask(suitableBlocks);
+
+  suitabilityLayer.setEeObject(finalScore);
 
   suitabilityLayer.setName(
     'Suitable Sites | Slope <= ' + slopeThreshold.toFixed(2) +
@@ -694,6 +731,71 @@ function updateMap(centerOnCounty) {
     ' | Water stress <= ' + WATER_STRESS_LABELS[maxWaterStress] +
     (excludeDisasters ? ' | No disaster zones' : '')
   );
+
+
+  // ---- D2. COLOR STRETCH ----
+
+  if (stretchCheckbox.getValue()) {
+
+    applyLegendMode(true);
+
+    // 5th and 95th percentile of the passing blocks in this
+    // county become the ends of the color ramp. The layer keeps
+    // its current colors until the result arrives.
+    var percentiles = finalScore.reduceRegion({
+      reducer: ee.Reducer.percentile([5, 95]),
+      geometry: countyGeometry,
+      scale: blockSize,
+      crs: analysisProjection,
+      maxPixels: 1e9,
+      bestEffort: true,
+      tileScale: 4
+    });
+
+    percentiles.evaluate(function(p, error) {
+
+      // A newer update has started; ignore this result.
+      if (myUpdate !== updateCounter) {
+        return;
+      }
+
+      if (error || !p) {
+        return;
+      }
+
+      var lo = p.suitability_p5;
+      var hi = p.suitability_p95;
+
+      // No passing blocks, or no usable spread.
+      if (lo === null || hi === null ||
+          lo === undefined || hi === undefined) {
+        return;
+      }
+
+      if (hi <= lo) {
+        // All blocks score about the same: show one flat color.
+        hi = lo + 0.05;
+      }
+
+      suitabilityLayer.setVisParams({
+        min: lo,
+        max: hi,
+        palette: SCORE_PALETTE
+      });
+
+    });
+
+  } else {
+
+    applyLegendMode(false);
+
+    suitabilityLayer.setVisParams({
+      min: 0,
+      max: 1,
+      palette: SCORE_PALETTE
+    });
+
+  }
 
 
   // ---- POWER PLANTS LAYER ----
@@ -878,6 +980,10 @@ waterStressSlider.onChange(function(value) {
   updateMap(false);
 });
 
+stretchCheckbox.onChange(function() {
+  updateMap(false);
+});
+
 
 // ============================================================
 // 11. UI PANEL
@@ -916,11 +1022,15 @@ var legendBar = ui.Thumbnail({
   style: {stretch: 'horizontal', margin: '0 8px', maxHeight: '24px'}
 });
 
+legendLowLabel = ui.Label(
+  'Relatively marginal',
+  {margin: '0 8px', stretch: 'horizontal'}
+);
+
+legendHighLabel = ui.Label('Relatively best', {margin: '0 8px'});
+
 var legendLabels = ui.Panel(
-  [
-    ui.Label('Marginal', {margin: '0 8px', stretch: 'horizontal'}),
-    ui.Label('Best', {margin: '0 8px'})
-  ],
+  [legendLowLabel, legendHighLabel],
   ui.Panel.Layout.flow('horizontal')
 );
 
@@ -981,6 +1091,7 @@ var panel = ui.Panel({
     opacitySlider,
 
     sectionLabel('SUITABILITY SCORE', '15px'),
+    stretchCheckbox,
     legendBar,
     legendLabels
 
